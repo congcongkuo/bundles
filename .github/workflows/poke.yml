@@ -18,6 +18,7 @@ jobs:
     runs-on: macos-latest
 
     env:
+      TARGET_ARCH: arm64
       POKE_VERSION: ${{ inputs.POKE_VERSION }}
 
     steps:
@@ -99,46 +100,53 @@ jobs:
           bundle_version="$(printf '%s' "$version" | sed -E 's/[^0-9.].*$//; s/\.$//')"
           test -n "$bundle_version" || bundle_version=0
 
-          mkdir -p "$app"
-          cp -a "$prefix/." "$app/"
-          mkdir -p "$app/Contents/MacOS" "$app/libexec" \
-                   "$app/share/licenses/GNU-poke"
-          cp "$POKE_SOURCE/COPYING" "$app/share/licenses/GNU-poke/"
+          # The installed prefix (bin, lib, libexec, ...) lives in
+          # Contents/MacOS, next to the CFBundleExecutable launcher. The
+          # contents of share/ are data, so they go to Contents/Resources.
+          root="$app/Contents/MacOS"
+          resources="$app/Contents/Resources"
+          mkdir -p "$root"
+          cp -a "$prefix/." "$root/"
+          mv "$root/share" "$resources"
+          mkdir -p "$root/libexec" "$resources/licenses/GNU-poke"
+          cp "$POKE_SOURCE/COPYING" "$resources/licenses/GNU-poke/"
 
           # Keep stable shell launchers in bin and put the Mach-O files in
           # libexec. The launchers derive all data paths from the bundle's
           # location, so the bundle does not have to live in /Applications.
           for program in poke poked pokefmt; do
-            if [[ -f "$app/bin/$program" ]]; then
-              mv "$app/bin/$program" "$app/libexec/$program"
-              cat >"$app/bin/$program" <<'LAUNCHER'
+            if [[ -f "$root/bin/$program" ]]; then
+              mv "$root/bin/$program" "$root/libexec/$program"
+              cat >"$root/bin/$program" <<'LAUNCHER'
           #!/bin/sh
           set -eu
-          root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
-          : "${POKEDATADIR:=$root/share/poke}"
-          : "${POKECONFIGDIR:=$root/share/poke}"
-          : "${POKEPICKLESDIR:=$root/share/poke/pickles}"
-          : "${POKEAPPDIR:=$root/share/poke/poke}"
-          : "${POKEDAPPDIR:=$root/share/poke/poked}"
-          : "${POKEFMTAPPDIR:=$root/share/poke/pokefmt}"
-          : "${POKEDOCDIR:=$root/share/poke/poke}"
-          : "${POKEINFODIR:=$root/share/info}"
-          : "${POKESTYLESDIR:=$root/share/poke/poke}"
+          contents=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+          root="$contents/MacOS"
+          share="$contents/Resources"
+          : "${POKEDATADIR:=$share/poke}"
+          : "${POKECONFIGDIR:=$share/poke}"
+          : "${POKEPICKLESDIR:=$share/poke/pickles}"
+          : "${POKEAPPDIR:=$share/poke/poke}"
+          : "${POKEDAPPDIR:=$share/poke/poked}"
+          : "${POKEFMTAPPDIR:=$share/poke/pokefmt}"
+          : "${POKEDOCDIR:=$share/poke/poke}"
+          : "${POKEINFODIR:=$share/info}"
+          : "${POKESTYLESDIR:=$share/poke/poke}"
           export POKEDATADIR POKECONFIGDIR POKEPICKLESDIR POKEAPPDIR
           export POKEDAPPDIR POKEFMTAPPDIR POKEDOCDIR POKEINFODIR POKESTYLESDIR
           exec "$root/libexec/$(basename -- "$0")" "$@"
           LAUNCHER
-              chmod 755 "$app/bin/$program"
+              chmod 755 "$root/bin/$program"
             fi
           done
 
-          cat >"$app/Contents/MacOS/poke" <<'LAUNCHER'
+          cat >"$root/poke" <<'LAUNCHER'
           #!/bin/sh
           set -eu
-          app=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
-          exec "$app/bin/poke" "$@"
+          root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+          exec "$root/bin/poke" "$@"
           LAUNCHER
-          chmod 755 "$app/Contents/MacOS/poke"
+          chmod 755 "$root/poke"
 
           cat >"$app/Contents/Info.plist" <<'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
@@ -164,11 +172,12 @@ jobs:
           # Remove development-only files. Keep the public dylib and all
           # runtime data, documentation, translations, and pickles.
           find "$app" -type f \( -name '*.a' -o -name '*.la' \) -delete
-          rm -rf "$app/include" "$app/lib/pkgconfig"
+          rm -rf "$root/include" "$root/lib/pkgconfig"
 
           # Recursively copy every non-system dylib and rewrite all load
           # commands to use paths relative to each executable or dylib.
-          APP="$app" PREFIX="$prefix" BREW_PREFIX="$(brew --prefix)" python3 <<'PY'
+          # APP is the bundled prefix root (Contents/MacOS).
+          APP="$root" PREFIX="$prefix" BREW_PREFIX="$(brew --prefix)" python3 <<'PY'
           import os
           import pathlib
           import shutil
@@ -351,7 +360,7 @@ jobs:
           PY
 
           # Preserve dependency license texts and record exact Homebrew builds.
-          licenses="$app/share/licenses"
+          licenses="$resources/licenses"
           formulae="$({ printf '%s\n' bdw-gc gettext readline; brew deps --formula --union bdw-gc gettext readline; } | sort -u)"
           : >"$licenses/HOMEBREW-VERSIONS.txt"
           while IFS= read -r formula; do
@@ -377,10 +386,11 @@ jobs:
               codesign --force --sign - "$file"
               codesign --verify --strict "$file"
             fi
-          done < <(find "$app/libexec" "$app/lib" -type f -print0)
+          done < <(find "$root/libexec" "$root/lib" -type f -print0)
 
-          [[ "$(file -b "$app/libexec/poke")" == *"$TARGET_ARCH"* ]]
-          "$app/bin/poke" --version
+          [[ "$(file -b "$root/libexec/poke")" == *"$TARGET_ARCH"* ]]
+          "$root/bin/poke" --version
+          "$root/poke" --version
 
           mkdir -p dist
           archive="dist/gnu-poke-${version}-macos-${TARGET_ARCH}.app.zip"
