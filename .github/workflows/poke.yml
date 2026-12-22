@@ -101,6 +101,35 @@ jobs:
           # --set-customization-variable.
           export PATH="$prefix/bin:$(brew --prefix texinfo)/bin:$PATH"
 
+          # pktest.pk makes the test script exit 1 when any test fails, even
+          # one marked TODO, and the Makefile then reports a plain FAIL.
+          # All poke-dwarf tests are marked TODO ("WIP") upstream. So when
+          # `make check` fails, read the TAP output in the test logs and
+          # fail only if the plan is incomplete or a non-TODO test failed.
+          check_pickle() {
+            make check && return 0
+
+            local log status=0
+            for log in test-*.log; do
+              [[ "$log" == test-suite.log ]] && continue
+              echo "::group::$log"
+              cat "$log"
+              echo "::endgroup::"
+
+              local planned ran failed
+              planned="$(sed -nE 's/^1\.\.([0-9]+).*/\1/p' "$log" | head -n 1)"
+              ran="$(grep -cE '^(not )?ok ' "$log" || true)"
+              failed="$(grep -E '^not ok ' "$log" | grep -vc '# TODO' || true)"
+              if [[ -z "$planned" || "$ran" != "$planned" || "$failed" != 0 ]]; then
+                echo "::error::$log: planned=${planned:-none} ran=$ran failed=$failed"
+                status=1
+              else
+                echo "::warning::$log: only tests marked TODO failed"
+              fi
+            done
+            return "$status"
+          }
+
           for pickle in poke-elf poke-dwarf; do
             source_dir="$RUNNER_TEMP/$pickle-source"
             git clone --depth 1 \
@@ -114,7 +143,7 @@ jobs:
               autoreconf -fi -I "$prefix/share/aclocal"
               ./configure --prefix="$prefix"
               make
-              make check
+              check_pickle
               make install
             )
 
