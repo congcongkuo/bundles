@@ -1,4 +1,4 @@
-name: Build Emacs
+name: Build Emacs macOS app bundle
 
 run-name: Build Emacs ${{ inputs.version }}
 

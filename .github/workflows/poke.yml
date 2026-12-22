@@ -1,4 +1,6 @@
-name: Build macOS app bundles
+name: Build GNU poke macOS app bundle
+
+run-name: Build GNU poke ${{ inputs.POKE_VERSION }}
 
 on:
   workflow_dispatch:
@@ -13,13 +15,9 @@ permissions: {}
 
 jobs:
   build:
-    name: Build arm64 bundle
     runs-on: macos-latest
-    timeout-minutes: 60
 
     env:
-      MACOSX_DEPLOYMENT_TARGET: "15.0"
-      TARGET_ARCH: arm64
       POKE_VERSION: ${{ inputs.POKE_VERSION }}
 
     steps:
@@ -390,7 +388,7 @@ jobs:
           shasum -a 256 "$archive" >"$archive.sha256"
 
       - name: Upload app bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: gnu-poke-macos-arm64
           path: |
