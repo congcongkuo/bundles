@@ -147,7 +147,7 @@ jobs:
               make install
             )
 
-            # share/ ends up in Contents/Resources of the bundle.
+            # share/ ends up in Contents/MacOS/share of the bundle.
             mkdir -p "$prefix/share/licenses/$pickle"
             cp "$source_dir/COPYING" "$prefix/share/licenses/$pickle/"
             printf '%s %s\n' "$pickle" "$commit" \
@@ -165,16 +165,13 @@ jobs:
           bundle_version="$(printf '%s' "$version" | sed -E 's/[^0-9.].*$//; s/\.$//')"
           test -n "$bundle_version" || bundle_version=0
 
-          # The installed prefix (bin, lib, libexec, ...) lives in
-          # Contents/MacOS, next to the CFBundleExecutable launcher. The
-          # contents of share/ are data, so they go to Contents/Resources.
+          # The installed prefix (bin, lib, libexec, share, ...) lives in
+          # Contents/MacOS, next to the CFBundleExecutable launcher.
           root="$app/Contents/MacOS"
-          resources="$app/Contents/Resources"
           mkdir -p "$root"
           cp -a "$prefix/." "$root/"
-          mv "$root/share" "$resources"
-          mkdir -p "$root/libexec" "$resources/licenses/GNU-poke"
-          cp "$POKE_SOURCE/COPYING" "$resources/licenses/GNU-poke/"
+          mkdir -p "$root/libexec" "$root/share/licenses/GNU-poke"
+          cp "$POKE_SOURCE/COPYING" "$root/share/licenses/GNU-poke/"
 
           # Keep stable shell launchers in bin and put the Mach-O files in
           # libexec. The launchers derive all data paths from the bundle's
@@ -185,9 +182,8 @@ jobs:
               cat >"$root/bin/$program" <<'LAUNCHER'
           #!/bin/sh
           set -eu
-          contents=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
-          root="$contents/MacOS"
-          share="$contents/Resources"
+          root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+          share="$root/share"
           : "${POKEDATADIR:=$share/poke}"
           : "${POKECONFIGDIR:=$share/poke}"
           : "${POKEPICKLESDIR:=$share/poke/pickles}"
@@ -425,7 +421,7 @@ jobs:
           PY
 
           # Preserve dependency license texts and record exact Homebrew builds.
-          licenses="$resources/licenses"
+          licenses="$root/share/licenses"
           formulae="$({ printf '%s\n' bdw-gc gettext readline; brew deps --formula --union bdw-gc gettext readline; } | sort -u)"
           : >"$licenses/HOMEBREW-VERSIONS.txt"
           while IFS= read -r formula; do
@@ -460,7 +456,7 @@ jobs:
           "$root/bin/poke" --version
           "$root/poke" --version
 
-          # The bundled poke must find the pickles in Contents/Resources.
+          # The bundled poke must find the pickles in Contents/MacOS/share.
           load_test="$RUNNER_TEMP/load-pickles.pk"
           printf 'load elf;\nload dwarf;\n' >"$load_test"
           (cd "$RUNNER_TEMP" && "$root/bin/poke" -q -L "$load_test")
