@@ -147,7 +147,7 @@ jobs:
               make install
             )
 
-            # share/ ends up in Contents/MacOS/share of the bundle.
+            # share/ ends up in Contents/Resources/share of the bundle.
             mkdir -p "$prefix/share/licenses/$pickle"
             cp "$source_dir/COPYING" "$prefix/share/licenses/$pickle/"
             printf '%s %s\n' "$pickle" "$commit" \
@@ -166,9 +166,10 @@ jobs:
           test -n "$bundle_version" || bundle_version=0
 
           # The installed prefix (bin, lib, libexec, share, ...) lives in
-          # Contents/MacOS, next to the CFBundleExecutable launcher.
-          root="$app/Contents/MacOS"
-          mkdir -p "$root"
+          # Contents/Resources. Contents/MacOS only holds the
+          # CFBundleExecutable launcher.
+          root="$app/Contents/Resources"
+          mkdir -p "$root" "$app/Contents/MacOS"
           cp -a "$prefix/." "$root/"
           mkdir -p "$root/libexec" "$root/share/licenses/GNU-poke"
           cp "$POKE_SOURCE/COPYING" "$root/share/licenses/GNU-poke/"
@@ -201,13 +202,13 @@ jobs:
             fi
           done
 
-          cat >"$root/poke" <<'LAUNCHER'
+          cat >"$app/Contents/MacOS/poke" <<'LAUNCHER'
           #!/bin/sh
           set -eu
-          root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-          exec "$root/bin/poke" "$@"
+          contents=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+          exec "$contents/Resources/bin/poke" "$@"
           LAUNCHER
-          chmod 755 "$root/poke"
+          chmod 755 "$app/Contents/MacOS/poke"
 
           cat >"$app/Contents/Info.plist" <<'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
@@ -237,7 +238,7 @@ jobs:
 
           # Recursively copy every non-system dylib and rewrite all load
           # commands to use paths relative to each executable or dylib.
-          # APP is the bundled prefix root (Contents/MacOS).
+          # APP is the bundled prefix root (Contents/Resources).
           APP="$root" PREFIX="$prefix" BREW_PREFIX="$(brew --prefix)" python3 <<'PY'
           import os
           import pathlib
@@ -454,12 +455,14 @@ jobs:
           # back to files from the CI install instead of the bundle.
           mv "$prefix" "$prefix.hidden"
           "$root/bin/poke" --version
-          "$root/poke" --version
+          "$app/Contents/MacOS/poke" --version
 
-          # The bundled poke must find the pickles in Contents/MacOS/share.
-          load_test="$RUNNER_TEMP/load-pickles.pk"
-          printf 'load elf;\nload dwarf;\n' >"$load_test"
-          (cd "$RUNNER_TEMP" && "$root/bin/poke" -q -L "$load_test")
+          # The bundled poke must find the pickles in Contents/Resources/share.
+          # Use -c, not a -L script: in poke 5.0, a -L script that loads
+          # elf twice (dwarf loads elf itself) aborts with the assertion
+          # PVM_IS_SCT (sct) in pvm_ref_struct_cstr, even outside a bundle.
+          (cd "$RUNNER_TEMP" &&
+            "$root/bin/poke" -q -c 'load elf' -c 'load dwarf' -c 'exit')
 
           mkdir -p dist
           archive="dist/gnu-poke-${version}-macos-${TARGET_ARCH}.app.zip"
