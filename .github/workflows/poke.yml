@@ -89,6 +89,42 @@ jobs:
           make -C "$RUNNER_TEMP/poke-build" check
           make -C "$RUNNER_TEMP/poke-build" install
 
+      - name: Build and install poke-elf and poke-dwarf pickles
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          prefix="$RUNNER_TEMP/poke-prefix"
+
+          # Use the poke just installed (configure looks it up in PATH to
+          # run the pickle test suites) and a makeinfo new enough for
+          # --set-customization-variable.
+          export PATH="$prefix/bin:$(brew --prefix texinfo)/bin:$PATH"
+
+          for pickle in poke-elf poke-dwarf; do
+            source_dir="$RUNNER_TEMP/$pickle-source"
+            git clone --depth 1 \
+              "https://git.savannah.gnu.org/git/poke/$pickle.git" "$source_dir"
+            commit="$(git -C "$source_dir" rev-parse HEAD)"
+
+            # The repositories carry no generated files. poke.m4, which
+            # defines PK_PROG_POKE and PK_CHECK_PICKLE, comes from poke.
+            (
+              cd "$source_dir"
+              autoreconf -fi -I "$prefix/share/aclocal"
+              ./configure --prefix="$prefix"
+              make
+              make check
+              make install
+            )
+
+            # share/ ends up in Contents/Resources of the bundle.
+            mkdir -p "$prefix/share/licenses/$pickle"
+            cp "$source_dir/COPYING" "$prefix/share/licenses/$pickle/"
+            printf '%s %s\n' "$pickle" "$commit" \
+              >>"$prefix/share/licenses/PICKLE-VERSIONS.txt"
+          done
+
       - name: Assemble the relocatable app bundle
         shell: bash
         run: |
@@ -389,8 +425,16 @@ jobs:
           done < <(find "$root/libexec" "$root/lib" -type f -print0)
 
           [[ "$(file -b "$root/libexec/poke")" == *"$TARGET_ARCH"* ]]
+          # Hide the build prefix so the checks below cannot silently fall
+          # back to files from the CI install instead of the bundle.
+          mv "$prefix" "$prefix.hidden"
           "$root/bin/poke" --version
           "$root/poke" --version
+
+          # The bundled poke must find the pickles in Contents/Resources.
+          load_test="$RUNNER_TEMP/load-pickles.pk"
+          printf 'load elf;\nload dwarf;\n' >"$load_test"
+          (cd "$RUNNER_TEMP" && "$root/bin/poke" -q -L "$load_test")
 
           mkdir -p dist
           archive="dist/gnu-poke-${version}-macos-${TARGET_ARCH}.app.zip"
