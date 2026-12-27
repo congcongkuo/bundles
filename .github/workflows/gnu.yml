@@ -1,4 +1,4 @@
-name: Build GNU Guile and GNU poke macOS bundle
+name: Build GNU macOS bundle
 
 run-name: Build GNU Guile ${{ inputs.GUILE_VERSION }} and GNU poke ${{ inputs.POKE_VERSION }}
 
@@ -91,6 +91,9 @@ jobs:
 
           # libffi comes from macOS (/usr/lib/libffi.dylib), so it does not
           # need to be bundled. The SDK has no pkg-config file for it.
+          # configure judges macOS's iconv "not working" and then leaves
+          # out -liconv, so libguile fails to link (_iconv_open etc.).
+          # /usr/lib/libiconv.2.dylib is part of macOS, so it is not bundled.
           sdk="$(xcrun --show-sdk-path)"
 
           cd "$build"
@@ -103,7 +106,8 @@ jobs:
             --with-libunistring-prefix="$(brew --prefix libunistring)" \
             --with-libreadline-prefix="$(brew --prefix readline)" \
             LIBFFI_CFLAGS="-I$sdk/usr/include/ffi" \
-            LIBFFI_LIBS="-lffi"
+            LIBFFI_LIBS="-lffi" \
+            LIBS="-liconv"
 
           # Guile's full test suite takes a long time; the bundle step runs
           # smoke tests against the relocated Guile instead.
