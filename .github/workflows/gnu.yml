@@ -109,9 +109,39 @@ jobs:
             LIBFFI_LIBS="-lffi" \
             LIBS="-liconv"
 
+          # If a Guile process crashes, print the newest macOS crash report
+          # (it has the native backtrace) before failing the step.
+          crash_reports() {
+            local report
+            report="$(ls -t "$HOME"/Library/Logs/DiagnosticReports/guile*.ips \
+                            /Library/Logs/DiagnosticReports/guile*.ips 2>/dev/null | head -n 1 || true)"
+            if [[ -n "$report" ]]; then
+              echo "::group::Crash report $report"
+              head -c 200000 "$report"
+              echo
+              echo "::endgroup::"
+            fi
+          }
+
+          # The bootstrap compiler runs Guile's C interpreter, which
+          # recurses deeply; give it the largest stack macOS allows.
+          ulimit -s "$(ulimit -H -s)" 2>/dev/null || ulimit -s 65520 || true
+          echo "Stack limit: $(ulimit -s)"
+
+          jobs="$(sysctl -n hw.logicalcpu)"
+          # Build the C parts in parallel, then stage0 (the bootstrap
+          # compile of eval.scm, psyntax.scm and the compiler) serially:
+          # Guile 3.0.12 crashed in stage0 under parallel make on macOS,
+          # but built when stage0 ran with -j1. Later stages use the
+          # compiled stage0 and run in parallel again.
+          make -j"$jobs" -C lib
+          make -j"$jobs" -C meta
+          make -j"$jobs" -C libguile
+          make -j1 -C stage0 || { crash_reports; exit 1; }
+
           # Guile's full test suite takes a long time; the bundle step runs
           # smoke tests against the relocated Guile instead.
-          make -j"$(sysctl -n hw.logicalcpu)"
+          make -j"$jobs" || { crash_reports; exit 1; }
           make install
 
       - name: Configure GNU poke
