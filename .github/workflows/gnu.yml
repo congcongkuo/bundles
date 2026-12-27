@@ -1,0 +1,598 @@
+name: Build GNU Guile and GNU poke macOS bundle
+
+run-name: Build GNU Guile ${{ inputs.GUILE_VERSION }} and GNU poke ${{ inputs.POKE_VERSION }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      GUILE_VERSION:
+        description: GNU Guile release version to build
+        required: true
+        default: "3.0.12"
+        type: string
+      POKE_VERSION:
+        description: GNU poke release version to build
+        required: true
+        default: "5.0"
+        type: string
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    env:
+      TARGET_ARCH: arm64
+      GUILE_VERSION: ${{ inputs.GUILE_VERSION }}
+      POKE_VERSION: ${{ inputs.POKE_VERSION }}
+
+    steps:
+      - name: Install build and runtime dependencies
+        run: |
+          brew update
+          brew install \
+            autoconf automake bdw-gc bison dejagnu flex gawk gettext gmp gnu-sed \
+            gnupg help2man libtool libunistring pkg-config readline texinfo
+
+      - name: Download and verify GNU Guile and GNU poke sources
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for version in "$GUILE_VERSION" "$POKE_VERSION"; do
+            if [[ ! "$version" =~ ^[0-9]+([.][0-9]+)*$ ]]; then
+              echo "Invalid version: $version" >&2
+              exit 1
+            fi
+          done
+
+          keyring="$RUNNER_TEMP/gnu-keyring.gpg"
+          curl --fail --location --retry 3 --show-error \
+            --output "$keyring" "https://ftp.gnu.org/gnu/gnu-keyring.gpg"
+
+          # fetch <package> <version> <archive suffix> <env variable>
+          fetch() {
+            local package="$1" version="$2" suffix="$3" variable="$4"
+            local archive="$RUNNER_TEMP/$package-$version.$suffix"
+            local source_dir="$RUNNER_TEMP/$package-source"
+            local url="https://ftp.gnu.org/gnu/$package/$package-$version.$suffix"
+
+            curl --fail --location --retry 3 --show-error \
+              --output "$archive" "$url"
+            curl --fail --location --retry 3 --show-error \
+              --output "$archive.sig" "$url.sig"
+            gpgv --keyring "$keyring" "$archive.sig" "$archive"
+
+            mkdir -p "$source_dir"
+            tar -xf "$archive" --strip-components=1 -C "$source_dir"
+            printf '%s=%s\n' "$variable" "$source_dir" >>"$GITHUB_ENV"
+          }
+
+          fetch guile "$GUILE_VERSION" tar.xz GUILE_SOURCE
+          fetch poke "$POKE_VERSION" tar.gz POKE_SOURCE
+
+      - name: Build and install GNU Guile
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          prefix="$RUNNER_TEMP/gnu-prefix"
+          build="$RUNNER_TEMP/guile-build"
+          mkdir -p "$prefix" "$build"
+
+          # Guile's build scripts expect GNU sed.
+          export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
+
+          # Guile 3.0.12's bootstrap compiler can segfault on macOS when
+          # the locale is not UTF-8 (for example LC_ALL=C).
+          export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
+          export PKG_CONFIG_PATH="$(brew --prefix bdw-gc)/lib/pkgconfig"
+
+          # libffi comes from macOS (/usr/lib/libffi.dylib), so it does not
+          # need to be bundled. The SDK has no pkg-config file for it.
+          sdk="$(xcrun --show-sdk-path)"
+
+          cd "$build"
+          "$GUILE_SOURCE/configure" \
+            --prefix="$prefix" \
+            --disable-dependency-tracking \
+            --disable-static \
+            --disable-nls \
+            --with-libgmp-prefix="$(brew --prefix gmp)" \
+            --with-libunistring-prefix="$(brew --prefix libunistring)" \
+            --with-libreadline-prefix="$(brew --prefix readline)" \
+            LIBFFI_CFLAGS="-I$sdk/usr/include/ffi" \
+            LIBFFI_LIBS="-lffi"
+
+          # Guile's full test suite takes a long time; the bundle step runs
+          # smoke tests against the relocated Guile instead.
+          make -j"$(sysctl -n hw.logicalcpu)"
+          make install
+
+      - name: Configure GNU poke
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          prefix="$RUNNER_TEMP/gnu-prefix"
+          build="$RUNNER_TEMP/poke-build"
+          mkdir -p "$prefix" "$build"
+
+          gc_prefix="$(brew --prefix bdw-gc)"
+          gettext_prefix="$(brew --prefix gettext)"
+          readline_prefix="$(brew --prefix readline)"
+
+          export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$(brew --prefix gawk)/bin:$(brew --prefix gettext)/bin:$(brew --prefix texinfo)/bin:$PATH"
+          export PKG_CONFIG_PATH="$gc_prefix/lib/pkgconfig:$gettext_prefix/lib/pkgconfig:$readline_prefix/lib/pkgconfig"
+
+          cd "$build"
+          "$POKE_SOURCE/configure" \
+            --prefix="$prefix" \
+            --disable-dependency-tracking \
+            --disable-libnbd \
+            --with-libreadline-prefix="$readline_prefix" \
+            --with-libtextstyle-prefix="$gettext_prefix"
+
+      - name: Build and install GNU poke
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -C "$RUNNER_TEMP/poke-build" -j"$(sysctl -n hw.logicalcpu)"
+          make -C "$RUNNER_TEMP/poke-build" check
+          make -C "$RUNNER_TEMP/poke-build" install
+
+      - name: Build and install poke-elf and poke-dwarf pickles
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          prefix="$RUNNER_TEMP/gnu-prefix"
+
+          # Use the poke just installed (configure looks it up in PATH to
+          # run the pickle test suites) and a makeinfo new enough for
+          # --set-customization-variable.
+          export PATH="$prefix/bin:$(brew --prefix texinfo)/bin:$PATH"
+
+          # pktest.pk makes the test script exit 1 when any test fails, even
+          # one marked TODO, and the Makefile then reports a plain FAIL.
+          # All poke-dwarf tests are marked TODO ("WIP") upstream. So when
+          # `make check` fails, read the TAP output in the test logs and
+          # fail only if the plan is incomplete or a non-TODO test failed.
+          check_pickle() {
+            make check && return 0
+
+            local log status=0
+            for log in test-*.log; do
+              [[ "$log" == test-suite.log ]] && continue
+              echo "::group::$log"
+              cat "$log"
+              echo "::endgroup::"
+
+              local planned ran failed
+              planned="$(sed -nE 's/^1\.\.([0-9]+).*/\1/p' "$log" | head -n 1)"
+              ran="$(grep -cE '^(not )?ok ' "$log" || true)"
+              failed="$(grep -E '^not ok ' "$log" | grep -vc '# TODO' || true)"
+              if [[ -z "$planned" || "$ran" != "$planned" || "$failed" != 0 ]]; then
+                echo "::error::$log: planned=${planned:-none} ran=$ran failed=$failed"
+                status=1
+              else
+                echo "::warning::$log: only tests marked TODO failed"
+              fi
+            done
+            return "$status"
+          }
+
+          for pickle in poke-elf poke-dwarf; do
+            source_dir="$RUNNER_TEMP/$pickle-source"
+            git clone --depth 1 \
+              "https://git.savannah.gnu.org/git/poke/$pickle.git" "$source_dir"
+            commit="$(git -C "$source_dir" rev-parse HEAD)"
+
+            # The repositories carry no generated files. poke.m4, which
+            # defines PK_PROG_POKE and PK_CHECK_PICKLE, comes from poke.
+            (
+              cd "$source_dir"
+              autoreconf -fi -I "$prefix/share/aclocal"
+              ./configure --prefix="$prefix"
+              make
+              check_pickle
+              make install
+            )
+
+            mkdir -p "$prefix/share/licenses/$pickle"
+            cp "$source_dir/COPYING" "$prefix/share/licenses/$pickle/"
+            printf '%s %s\n' "$pickle" "$commit" \
+              >>"$prefix/share/licenses/PICKLE-VERSIONS.txt"
+          done
+
+      - name: Assemble the relocatable gnu folder
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          prefix="$RUNNER_TEMP/gnu-prefix"
+          gnu="$RUNNER_TEMP/gnu"
+          guile_effective="${GUILE_VERSION%.*}"   # 3.0.12 -> 3.0
+
+          # gnu/ is the installed prefix (bin, lib, libexec, share, ...).
+          # poke.app and guile.app inside it only hold an Info.plist and an
+          # executable that does nothing and exits with status 0.
+          mkdir -p "$gnu"
+          cp -a "$prefix/." "$gnu/"
+          mkdir -p "$gnu/libexec" \
+                   "$gnu/share/licenses/GNU-guile" "$gnu/share/licenses/GNU-poke"
+          cp "$GUILE_SOURCE"/COPYING* "$GUILE_SOURCE/LICENSE" \
+             "$gnu/share/licenses/GNU-guile/"
+          cp "$POKE_SOURCE/COPYING" "$gnu/share/licenses/GNU-poke/"
+          test -d "$gnu/lib/guile/$guile_effective/ccache"
+
+          # Keep stable shell launchers in bin and put the Mach-O files in
+          # libexec. The launchers derive all data paths from the folder's
+          # location, so gnu/ can live anywhere.
+          for program in poke poked pokefmt; do
+            if [[ -f "$gnu/bin/$program" ]]; then
+              mv "$gnu/bin/$program" "$gnu/libexec/$program"
+              cat >"$gnu/bin/$program" <<'LAUNCHER'
+          #!/bin/sh
+          set -eu
+          root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+          share="$root/share"
+          : "${POKEDATADIR:=$share/poke}"
+          : "${POKECONFIGDIR:=$share/poke}"
+          : "${POKEPICKLESDIR:=$share/poke/pickles}"
+          : "${POKEAPPDIR:=$share/poke/poke}"
+          : "${POKEDAPPDIR:=$share/poke/poked}"
+          : "${POKEFMTAPPDIR:=$share/poke/pokefmt}"
+          : "${POKEDOCDIR:=$share/poke/poke}"
+          : "${POKEINFODIR:=$share/info}"
+          : "${POKESTYLESDIR:=$share/poke/poke}"
+          export POKEDATADIR POKECONFIGDIR POKEPICKLESDIR POKEAPPDIR
+          export POKEDAPPDIR POKEFMTAPPDIR POKEDOCDIR POKEINFODIR POKESTYLESDIR
+          exec "$root/libexec/$(basename -- "$0")" "$@"
+          LAUNCHER
+              chmod 755 "$gnu/bin/$program"
+            fi
+          done
+
+          # Guile replaces its compiled-in system paths with the
+          # GUILE_SYSTEM_* variables. GUILE_LOAD_PATH and friends stay free
+          # for the user's own modules.
+          mv "$gnu/bin/guile" "$gnu/libexec/guile"
+          sed "s|@EFFECTIVE@|$guile_effective|g" >"$gnu/bin/guile" <<'LAUNCHER'
+          #!/bin/sh
+          set -eu
+          root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+          share="$root/share/guile"
+          lib="$root/lib/guile/@EFFECTIVE@"
+          : "${GUILE_SYSTEM_PATH:=$share/@EFFECTIVE@:$share/site/@EFFECTIVE@:$share/site:$share}"
+          : "${GUILE_SYSTEM_COMPILED_PATH:=$lib/ccache:$lib/site-ccache}"
+          : "${GUILE_SYSTEM_EXTENSIONS_PATH:=$root/lib:$lib/extensions}"
+          export GUILE_SYSTEM_PATH GUILE_SYSTEM_COMPILED_PATH GUILE_SYSTEM_EXTENSIONS_PATH
+          exec "$root/libexec/guile" "$@"
+          LAUNCHER
+          chmod 755 "$gnu/bin/guile"
+
+          # guild (and its old name guile-tools, a symlink) runs the guile
+          # it was installed with; make it run the guile next to it.
+          sed -i '' \
+            "s|^exec \${GUILE:-[^}]*}|exec \${GUILE:-\"\$(dirname -- \"\$0\")/guile\"}|" \
+            "$gnu/bin/guild"
+          grep -q 'dirname -- "$0")/guile' "$gnu/bin/guild"
+
+          # Remove development-only files: headers, static and libtool
+          # archives, pkg-config data, and the tools that only wrap them.
+          find "$gnu" -type f \( -name '*.a' -o -name '*.la' \) -delete
+          rm -rf "$gnu/include" "$gnu/lib/pkgconfig" \
+                 "$gnu/bin/guile-config" "$gnu/bin/guile-snarf"
+
+          # make_app <program> <display name> <bundle id> <version>
+          make_app() {
+            local program="$1" display="$2" identifier="$3" version="$4"
+            local app="$gnu/$program.app"
+            local plist="$app/Contents/Info.plist"
+            local bundle_version
+            bundle_version="$(printf '%s' "$version" | sed -E 's/[^0-9.].*$//; s/\.$//')"
+            test -n "$bundle_version" || bundle_version=0
+
+            mkdir -p "$app/Contents/MacOS"
+            # The app's executable does nothing and exits successfully.
+            printf '#!/bin/sh\nexit 0\n' >"$app/Contents/MacOS/$program"
+            chmod 755 "$app/Contents/MacOS/$program"
+
+            local entry
+            while IFS= read -r entry; do
+              /usr/libexec/PlistBuddy -c "Add $entry" "$plist" >/dev/null
+            done <<PLIST
+          :CFBundleDevelopmentRegion string en
+          :CFBundleDisplayName string $display
+          :CFBundleExecutable string $program
+          :CFBundleIdentifier string $identifier
+          :CFBundleInfoDictionaryVersion string 6.0
+          :CFBundleName string $display
+          :CFBundlePackageType string APPL
+          :CFBundleShortVersionString string $version
+          :CFBundleVersion string $bundle_version
+          :LSMinimumSystemVersion string 15.0
+          :LSUIElement bool true
+          PLIST
+            plutil -lint "$plist"
+          }
+
+          make_app poke Poke org.gnu.poke "$POKE_VERSION"
+          make_app guile Guile org.gnu.guile "$GUILE_VERSION"
+
+          # Recursively copy every non-system dylib and rewrite all load
+          # commands to use paths relative to each executable or dylib.
+          GNU="$gnu" PREFIX="$prefix" BREW_PREFIX="$(brew --prefix)" python3 <<'PY'
+          import os
+          import pathlib
+          import shutil
+          import subprocess
+          import sys
+
+          gnu = pathlib.Path(os.environ["GNU"])
+          prefix = pathlib.Path(os.environ["PREFIX"])
+          brew_prefix = pathlib.Path(os.environ["BREW_PREFIX"])
+          libdir = gnu / "lib"
+
+          def output(*args):
+              return subprocess.check_output(args, text=True).strip()
+
+          def is_macho(path):
+              try:
+                  return "Mach-O" in output("file", "-b", str(path))
+              except (OSError, subprocess.CalledProcessError):
+                  return False
+
+          def install_id(path):
+              result = subprocess.run(
+                  ["otool", "-D", str(path)],
+                  text=True,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.DEVNULL,
+                  check=False,
+              )
+              lines = result.stdout.splitlines()
+              return lines[1].strip() if result.returncode == 0 and len(lines) > 1 else None
+
+          def dependencies(path):
+              lines = output("otool", "-L", str(path)).splitlines()[1:]
+              references = [line.strip().split(" ", 1)[0] for line in lines if line.strip()]
+              identifier = install_id(path)
+              if identifier is not None and references and references[0] == identifier:
+                  references.pop(0)
+              return references
+
+          def is_system(reference):
+              return reference.startswith("/usr/lib/") or reference.startswith("/System/Library/")
+
+          def under(path, parent):
+              try:
+                  path.resolve().relative_to(parent.resolve())
+                  return True
+              except ValueError:
+                  return False
+
+          def candidates():
+              # lib/ also holds thousands of Guile .go files (ELF, not
+              # Mach-O); only look at shared libraries and loadable modules.
+              for path in (gnu / "libexec").rglob("*"):
+                  if path.is_file() and not path.is_symlink():
+                      yield path
+              for pattern in ("*.dylib", "*.so"):
+                  for path in libdir.rglob(pattern):
+                      if path.is_file() and not path.is_symlink():
+                          yield path
+
+          origins = {}
+          queue = []
+          for path in candidates():
+              if is_macho(path):
+                  canonical = path.resolve()
+                  queue.append(canonical)
+                  installed = prefix / path.relative_to(gnu)
+                  if installed.exists():
+                      origins.setdefault(str(canonical), installed.resolve())
+
+          # Track canonical paths rather than inode numbers. install_name_tool
+          # may replace a Mach-O file and thereby change its inode; inode-based
+          # tracking can revisit cyclic dylib dependencies indefinitely.
+          seen = set()
+          while queue:
+              path = queue.pop(0).resolve()
+              if not path.exists() or not is_macho(path):
+                  continue
+              identity = str(path)
+              if identity in seen:
+                  continue
+              seen.add(identity)
+
+              # Homebrew bottles can arrive signed. Remove that signature once
+              # before changing load commands, then ad-hoc sign every Mach-O
+              # after all dependency rewriting has finished.
+              subprocess.run(
+                  ["codesign", "--remove-signature", str(path)],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+                  check=False,
+              )
+
+              # Loadable modules such as guile-readline.so have no install id.
+              if under(path, libdir) and install_id(path) is not None:
+                  subprocess.run(
+                      ["install_name_tool", "-id", f"@rpath/{path.name}", str(path)],
+                      check=True,
+                  )
+
+              for reference in dependencies(path):
+                  if is_system(reference):
+                      continue
+
+                  name = pathlib.Path(reference).name
+                  destination = libdir / name
+                  source = None
+
+                  if reference.startswith("/"):
+                      candidate = pathlib.Path(reference)
+                      try:
+                          bundled = gnu / candidate.relative_to(prefix)
+                          if bundled.exists():
+                              destination = bundled
+                              source = bundled
+                          elif candidate.exists():
+                              source = candidate
+                      except ValueError:
+                          if candidate.exists():
+                              source = candidate
+                  elif reference.startswith("@loader_path/"):
+                      candidate = path.parent / reference.removeprefix("@loader_path/")
+                      if candidate.exists():
+                          source = candidate
+
+                  origin = origins.get(str(path))
+                  if source is None and origin is not None:
+                      candidate = pathlib.Path(origin).resolve().parent / name
+                      if candidate.exists():
+                          source = candidate
+
+                  if source is None and destination.exists():
+                      source = destination
+
+                  if source is None:
+                      # This fallback mainly handles a pre-existing @rpath
+                      # reference in a Homebrew library.
+                      for root in (brew_prefix / "opt", prefix):
+                          if not root.exists():
+                              continue
+                          match = next((p for p in root.rglob(name) if p.is_file()), None)
+                          if match is not None:
+                              source = match
+                              break
+
+                  if source is None:
+                      sys.exit(f"Cannot locate dependency {reference!r} required by {path}")
+
+                  if not under(source, gnu):
+                      libdir.mkdir(parents=True, exist_ok=True)
+                      if not destination.exists():
+                          shutil.copy2(source.resolve(), destination)
+                      origins[str(destination.resolve())] = source.resolve()
+                      source = destination
+
+                  queue.append(source.resolve())
+                  # Keep the referenced file name (often a versioned
+                  # symlink) and compute the path relative to the file that
+                  # loads it: ../lib from libexec, ../../../ from
+                  # lib/guile/<version>/extensions.
+                  relative_reference = "@loader_path/" + os.path.relpath(
+                      source.parent.resolve() / source.name, path.parent
+                  )
+                  if reference != relative_reference:
+                      subprocess.run(
+                          ["install_name_tool", "-change", reference, relative_reference, str(path)],
+                          check=True,
+                      )
+
+          # Reject accidental references to the CI machine and verify each
+          # rewritten @loader_path dependency exists in gnu/.
+          for path in candidates():
+              if not is_macho(path):
+                  continue
+              for reference in dependencies(path):
+                  if is_system(reference):
+                      continue
+                  if not reference.startswith("@loader_path/"):
+                      sys.exit(f"Non-relocatable dependency {reference!r} remains in {path}")
+                  target = path.parent / reference.removeprefix("@loader_path/")
+                  if not target.exists():
+                      sys.exit(f"Missing bundled dependency {target} required by {path}")
+          PY
+
+          # Preserve dependency license texts and record exact Homebrew builds.
+          licenses="$gnu/share/licenses"
+          direct="bdw-gc gettext gmp libunistring readline"
+          formulae="$({ printf '%s\n' $direct; brew deps --formula --union $direct; } | sort -u)"
+          : >"$licenses/HOMEBREW-VERSIONS.txt"
+          while IFS= read -r formula; do
+            test -n "$formula" || continue
+            brew list --versions "$formula" >>"$licenses/HOMEBREW-VERSIONS.txt"
+            formula_prefix="$(brew --prefix "$formula")"
+            formula_license="$licenses/$formula"
+            mkdir -p "$formula_license"
+            while IFS= read -r -d '' license; do
+              relative="${license#"$formula_prefix"/}"
+              mkdir -p "$formula_license/$(dirname "$relative")"
+              cp "$license" "$formula_license/$relative"
+            done < <(find -L "$formula_prefix" -maxdepth 4 -type f \
+              \( -iname 'copying*' -o -iname 'license*' \) -print0)
+            rmdir "$formula_license" 2>/dev/null || true
+          done <<<"$formulae"
+
+          # install_name_tool invalidates Mach-O signatures. Ad-hoc signing is
+          # sufficient for locally run command-line executables, including on
+          # Apple silicon; it is not an Apple notarization signature.
+          while IFS= read -r -d '' file; do
+            if file -b "$file" | grep -q 'Mach-O'; then
+              codesign --force --sign - "$file"
+              codesign --verify --strict "$file"
+            fi
+          done < <(find "$gnu/libexec" "$gnu/lib" -type f \
+            \( -path "$gnu/libexec/*" -o -name '*.dylib' -o -name '*.so' \) -print0)
+
+          [[ "$(file -b "$gnu/libexec/poke")" == *"$TARGET_ARCH"* ]]
+          [[ "$(file -b "$gnu/libexec/guile")" == *"$TARGET_ARCH"* ]]
+
+          # Hide the build prefix so the checks below cannot silently fall
+          # back to files from the CI install instead of gnu/.
+          mv "$prefix" "$prefix.hidden"
+          cd "$RUNNER_TEMP"
+
+          "$gnu/bin/poke" --version
+          "$gnu/poke.app/Contents/MacOS/poke"
+          # Use -c, not a -L script: in poke 5.0, a -L script that loads
+          # elf twice (dwarf loads elf itself) aborts with the assertion
+          # PVM_IS_SCT (sct) in pvm_ref_struct_cstr, even outside a bundle.
+          "$gnu/bin/poke" -q -c 'load elf' -c 'load dwarf' -c 'exit'
+
+          "$gnu/bin/guile" --version
+          "$gnu/guile.app/Contents/MacOS/guile"
+          # Guile must use the bundled compiled files (any stale or missing
+          # .go file makes it print a note or auto-compile into ~/.cache),
+          # and load the bundled guile-readline extension.
+          guile_check="$RUNNER_TEMP/guile-check.scm"
+          cat >"$guile_check" <<'SCHEME'
+          (use-modules (ice-9 readline) (srfi srfi-1))
+          (let ((root (canonicalize-path (cadr (command-line))))
+                (go (search-path %load-compiled-path "srfi/srfi-1.go")))
+            (unless (and go (string-prefix? root (canonicalize-path go)))
+              (error "srfi-1.go not loaded from the bundle:" go))
+            (unless (= 45 (fold + 0 (iota 10)))
+              (error "arithmetic is broken")))
+          SCHEME
+          "$gnu/bin/guile" --no-auto-compile \
+            "$guile_check" "$gnu" 2>"$guile_check.err" || {
+            cat "$guile_check.err" >&2
+            exit 1
+          }
+          cat "$guile_check.err" >&2
+          if grep -q '^;;;' "$guile_check.err"; then
+            echo "::error::Guile reported stale or missing compiled files" >&2
+            exit 1
+          fi
+          "$gnu/bin/guild" compile -o "$guile_check.go" "$guile_check"
+
+          cd "$GITHUB_WORKSPACE"
+          mkdir -p dist
+          archive="dist/gnu-guile-${GUILE_VERSION}-poke-${POKE_VERSION}-macos-${TARGET_ARCH}.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$gnu" "$archive"
+          shasum -a 256 "$archive" >"$archive.sha256"
+
+      - name: Upload gnu folder
+        uses: actions/upload-artifact@v6
+        with:
+          name: gnu-macos-arm64
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
