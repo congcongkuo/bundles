@@ -134,6 +134,9 @@ jobs:
           # Guile 3.0.12 crashed in stage0 under parallel make on macOS,
           # but built when stage0 ran with -j1. Later stages use the
           # compiled stage0 and run in parallel again.
+          # The top-level make generates libguile/scmconfig.h before
+          # anything else; lib/ (gnulib) includes it.
+          make -C libguile scmconfig.h
           make -j"$jobs" -C lib
           make -j"$jobs" -C meta
           make -j"$jobs" -C libguile
