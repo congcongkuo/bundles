@@ -1,17 +1,17 @@
 name: Build GNU macOS bundle
 
-run-name: Build GNU Guile ${{ inputs.GUILE_VERSION }} and GNU poke ${{ inputs.POKE_VERSION }}
+run-name: Build macOS Bundles GNU Guile ${{ inputs.GUILE_VERSION }} and GNU poke ${{ inputs.POKE_VERSION }}
 
 on:
   workflow_dispatch:
     inputs:
       GUILE_VERSION:
-        description: GNU Guile release version to build
+        description: GNU Guile version
         required: true
         default: "3.0.12"
         type: string
       POKE_VERSION:
-        description: GNU poke release version to build
+        description: GNU poke version
         required: true
         default: "5.0"
         type: string
@@ -19,7 +19,7 @@ on:
 permissions: {}
 
 jobs:
-  build:
+  build-macos-arm64:
     runs-on: macos-latest
 
     env:
