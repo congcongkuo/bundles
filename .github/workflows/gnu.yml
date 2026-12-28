@@ -1,6 +1,6 @@
 name: Build GNU macOS bundle
 
-run-name: Build macOS Bundles GNU Guile ${{ inputs.GUILE_VERSION }} and GNU poke ${{ inputs.POKE_VERSION }}
+run-name: Build macOS Bundles GNU Guile ${{ inputs.GUILE_VERSION }}
 
 on:
   workflow_dispatch:
@@ -9,11 +9,6 @@ on:
         description: GNU Guile version
         required: true
         default: "3.0.12"
-        type: string
-      POKE_VERSION:
-        description: GNU poke version
-        required: true
-        default: "5.0"
         type: string
 
 permissions: {}
@@ -25,27 +20,24 @@ jobs:
     env:
       TARGET_ARCH: arm64
       GUILE_VERSION: ${{ inputs.GUILE_VERSION }}
-      POKE_VERSION: ${{ inputs.POKE_VERSION }}
 
     steps:
       - name: Install build and runtime dependencies
         run: |
           brew update
           brew install \
-            autoconf automake bdw-gc bison dejagnu flex gawk gettext gmp gnu-sed \
-            gnupg help2man libtool libunistring pkg-config readline texinfo
+            bdw-gc gawk gmp gnu-sed gnupg libtool libunistring pkg-config \
+            readline texinfo
 
-      - name: Download and verify GNU Guile and GNU poke sources
+      - name: Download and verify GNU Guile source
         shell: bash
         run: |
           set -euo pipefail
 
-          for version in "$GUILE_VERSION" "$POKE_VERSION"; do
-            if [[ ! "$version" =~ ^[0-9]+([.][0-9]+)*$ ]]; then
-              echo "Invalid version: $version" >&2
-              exit 1
-            fi
-          done
+          if [[ ! "$GUILE_VERSION" =~ ^[0-9]+([.][0-9]+)*$ ]]; then
+            echo "Invalid version: $GUILE_VERSION" >&2
+            exit 1
+          fi
 
           keyring="$RUNNER_TEMP/gnu-keyring.gpg"
           curl --fail --location --retry 3 --show-error \
@@ -70,7 +62,6 @@ jobs:
           }
 
           fetch guile "$GUILE_VERSION" tar.xz GUILE_SOURCE
-          fetch poke "$POKE_VERSION" tar.gz POKE_SOURCE
 
       - name: Build and install GNU Guile
         shell: bash
@@ -148,102 +139,6 @@ jobs:
           make -j1 || { crash_reports; exit 1; }
           make install
 
-      - name: Configure GNU poke
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          prefix="$RUNNER_TEMP/gnu-prefix"
-          build="$RUNNER_TEMP/poke-build"
-          mkdir -p "$prefix" "$build"
-
-          gc_prefix="$(brew --prefix bdw-gc)"
-          gettext_prefix="$(brew --prefix gettext)"
-          readline_prefix="$(brew --prefix readline)"
-
-          export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$(brew --prefix gawk)/bin:$(brew --prefix gettext)/bin:$(brew --prefix texinfo)/bin:$PATH"
-          export PKG_CONFIG_PATH="$gc_prefix/lib/pkgconfig:$gettext_prefix/lib/pkgconfig:$readline_prefix/lib/pkgconfig"
-
-          cd "$build"
-          "$POKE_SOURCE/configure" \
-            --prefix="$prefix" \
-            --disable-dependency-tracking \
-            --disable-libnbd \
-            --with-libreadline-prefix="$readline_prefix" \
-            --with-libtextstyle-prefix="$gettext_prefix"
-
-      - name: Build and install GNU poke
-        shell: bash
-        run: |
-          set -euo pipefail
-          make -C "$RUNNER_TEMP/poke-build" -j"$(sysctl -n hw.logicalcpu)"
-          make -C "$RUNNER_TEMP/poke-build" check
-          make -C "$RUNNER_TEMP/poke-build" install
-
-      - name: Build and install poke-elf and poke-dwarf pickles
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          prefix="$RUNNER_TEMP/gnu-prefix"
-
-          # Use the poke just installed (configure looks it up in PATH to
-          # run the pickle test suites) and a makeinfo new enough for
-          # --set-customization-variable.
-          export PATH="$prefix/bin:$(brew --prefix texinfo)/bin:$PATH"
-
-          # pktest.pk makes the test script exit 1 when any test fails, even
-          # one marked TODO, and the Makefile then reports a plain FAIL.
-          # All poke-dwarf tests are marked TODO ("WIP") upstream. So when
-          # `make check` fails, read the TAP output in the test logs and
-          # fail only if the plan is incomplete or a non-TODO test failed.
-          check_pickle() {
-            make check && return 0
-
-            local log status=0
-            for log in test-*.log; do
-              [[ "$log" == test-suite.log ]] && continue
-              echo "::group::$log"
-              cat "$log"
-              echo "::endgroup::"
-
-              local planned ran failed
-              planned="$(sed -nE 's/^1\.\.([0-9]+).*/\1/p' "$log" | head -n 1)"
-              ran="$(grep -cE '^(not )?ok ' "$log" || true)"
-              failed="$(grep -E '^not ok ' "$log" | grep -vc '# TODO' || true)"
-              if [[ -z "$planned" || "$ran" != "$planned" || "$failed" != 0 ]]; then
-                echo "::error::$log: planned=${planned:-none} ran=$ran failed=$failed"
-                status=1
-              else
-                echo "::warning::$log: only tests marked TODO failed"
-              fi
-            done
-            return "$status"
-          }
-
-          for pickle in poke-elf poke-dwarf; do
-            source_dir="$RUNNER_TEMP/$pickle-source"
-            git clone --depth 1 \
-              "https://git.savannah.gnu.org/git/poke/$pickle.git" "$source_dir"
-            commit="$(git -C "$source_dir" rev-parse HEAD)"
-
-            # The repositories carry no generated files. poke.m4, which
-            # defines PK_PROG_POKE and PK_CHECK_PICKLE, comes from poke.
-            (
-              cd "$source_dir"
-              autoreconf -fi -I "$prefix/share/aclocal"
-              ./configure --prefix="$prefix"
-              make
-              check_pickle
-              make install
-            )
-
-            mkdir -p "$prefix/share/licenses/$pickle"
-            cp "$source_dir/COPYING" "$prefix/share/licenses/$pickle/"
-            printf '%s %s\n' "$pickle" "$commit" \
-              >>"$prefix/share/licenses/PICKLE-VERSIONS.txt"
-          done
-
       - name: Assemble the relocatable gnu folder
         shell: bash
         run: |
@@ -254,45 +149,18 @@ jobs:
           guile_effective="${GUILE_VERSION%.*}"   # 3.0.12 -> 3.0
 
           # gnu/ is the installed prefix (bin, lib, libexec, share, ...).
-          # poke.app and guile.app inside it only hold an Info.plist and an
+          # guile.app inside it only holds an Info.plist and an
           # executable that does nothing and exits with status 0.
           mkdir -p "$gnu"
           cp -a "$prefix/." "$gnu/"
-          mkdir -p "$gnu/libexec" \
-                   "$gnu/share/licenses/GNU-guile" "$gnu/share/licenses/GNU-poke"
+          mkdir -p "$gnu/libexec" "$gnu/share/licenses/GNU-guile"
           cp "$GUILE_SOURCE"/COPYING* "$GUILE_SOURCE/LICENSE" \
              "$gnu/share/licenses/GNU-guile/"
-          cp "$POKE_SOURCE/COPYING" "$gnu/share/licenses/GNU-poke/"
           test -d "$gnu/lib/guile/$guile_effective/ccache"
 
-          # Keep stable shell launchers in bin and put the Mach-O files in
-          # libexec. The launchers derive all data paths from the folder's
+          # Keep a stable shell launcher in bin and put the Mach-O file in
+          # libexec. The launcher derives all data paths from the folder's
           # location, so gnu/ can live anywhere.
-          for program in poke poked pokefmt; do
-            if [[ -f "$gnu/bin/$program" ]]; then
-              mv "$gnu/bin/$program" "$gnu/libexec/$program"
-              cat >"$gnu/bin/$program" <<'LAUNCHER'
-          #!/bin/sh
-          set -eu
-          root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
-          share="$root/share"
-          : "${POKEDATADIR:=$share/poke}"
-          : "${POKECONFIGDIR:=$share/poke}"
-          : "${POKEPICKLESDIR:=$share/poke/pickles}"
-          : "${POKEAPPDIR:=$share/poke/poke}"
-          : "${POKEDAPPDIR:=$share/poke/poked}"
-          : "${POKEFMTAPPDIR:=$share/poke/pokefmt}"
-          : "${POKEDOCDIR:=$share/poke/poke}"
-          : "${POKEINFODIR:=$share/info}"
-          : "${POKESTYLESDIR:=$share/poke/poke}"
-          export POKEDATADIR POKECONFIGDIR POKEPICKLESDIR POKEAPPDIR
-          export POKEDAPPDIR POKEFMTAPPDIR POKEDOCDIR POKEINFODIR POKESTYLESDIR
-          exec "$root/libexec/$(basename -- "$0")" "$@"
-          LAUNCHER
-              chmod 755 "$gnu/bin/$program"
-            fi
-          done
-
           # Guile replaces its compiled-in system paths with the
           # GUILE_SYSTEM_* variables. GUILE_LOAD_PATH and friends stay free
           # for the user's own modules.
@@ -357,7 +225,6 @@ jobs:
             plutil -lint "$plist"
           }
 
-          make_app poke Poke org.gnu.poke "$POKE_VERSION"
           make_app guile Guile org.gnu.guile "$GUILE_VERSION"
 
           # Recursively copy every non-system dylib and rewrite all load
@@ -549,7 +416,7 @@ jobs:
 
           # Preserve dependency license texts and record exact Homebrew builds.
           licenses="$gnu/share/licenses"
-          direct="bdw-gc gettext gmp libunistring readline"
+          direct="bdw-gc gmp libunistring readline"
           formulae="$({ printf '%s\n' $direct; brew deps --formula --union $direct; } | sort -u)"
           : >"$licenses/HOMEBREW-VERSIONS.txt"
           while IFS= read -r formula; do
@@ -578,20 +445,12 @@ jobs:
           done < <(find "$gnu/libexec" "$gnu/lib" -type f \
             \( -path "$gnu/libexec/*" -o -name '*.dylib' -o -name '*.so' \) -print0)
 
-          [[ "$(file -b "$gnu/libexec/poke")" == *"$TARGET_ARCH"* ]]
           [[ "$(file -b "$gnu/libexec/guile")" == *"$TARGET_ARCH"* ]]
 
           # Hide the build prefix so the checks below cannot silently fall
           # back to files from the CI install instead of gnu/.
           mv "$prefix" "$prefix.hidden"
           cd "$RUNNER_TEMP"
-
-          "$gnu/bin/poke" --version
-          "$gnu/poke.app/Contents/MacOS/poke"
-          # Use -c, not a -L script: in poke 5.0, a -L script that loads
-          # elf twice (dwarf loads elf itself) aborts with the assertion
-          # PVM_IS_SCT (sct) in pvm_ref_struct_cstr, even outside a bundle.
-          "$gnu/bin/poke" -q -c 'load elf' -c 'load dwarf' -c 'exit'
 
           "$gnu/bin/guile" --version
           "$gnu/guile.app/Contents/MacOS/guile"
@@ -622,7 +481,7 @@ jobs:
 
           cd "$GITHUB_WORKSPACE"
           mkdir -p dist
-          archive="dist/gnu-guile-${GUILE_VERSION}-poke-${POKE_VERSION}-macos-${TARGET_ARCH}.zip"
+          archive="dist/gnu-guile-${GUILE_VERSION}-macos-${TARGET_ARCH}.zip"
           ditto -c -k --sequesterRsrc --keepParent "$gnu" "$archive"
           shasum -a 256 "$archive" >"$archive.sha256"
 
