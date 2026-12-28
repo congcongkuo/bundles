@@ -26,7 +26,7 @@ jobs:
         run: |
           brew update
           brew install \
-            bdw-gc gawk gmp gnu-sed gnupg libtool libunistring pkg-config \
+            bdw-gc gawk gmp gnu-sed gnupg libiconv libtool libunistring pkg-config \
             readline texinfo
 
       - name: Download and verify GNU Guile source
@@ -82,9 +82,10 @@ jobs:
 
           # libffi comes from macOS (/usr/lib/libffi.dylib), so it does not
           # need to be bundled. The SDK has no pkg-config file for it.
-          # configure judges macOS's iconv "not working" and then leaves
-          # out -liconv, so libguile fails to link (_iconv_open etc.).
-          # /usr/lib/libiconv.2.dylib is part of macOS, so it is not bundled.
+          # macOS's iconv fails gnulib's test (it substitutes look-alike
+          # characters and reports success), so configure would build Guile
+          # without iconv support. Use GNU libiconv from Homebrew; the
+          # bundle step copies it into gnu/lib.
           sdk="$(xcrun --show-sdk-path)"
 
           cd "$build"
@@ -93,12 +94,14 @@ jobs:
             --disable-dependency-tracking \
             --disable-static \
             --disable-nls \
+            --with-libiconv-prefix="$(brew --prefix libiconv)" \
             --with-libgmp-prefix="$(brew --prefix gmp)" \
             --with-libunistring-prefix="$(brew --prefix libunistring)" \
             --with-libreadline-prefix="$(brew --prefix readline)" \
             LIBFFI_CFLAGS="-I$sdk/usr/include/ffi" \
-            LIBFFI_LIBS="-lffi" \
-            LIBS="-liconv"
+            LIBFFI_LIBS="-lffi"
+          # Stop here if configure still found no working iconv.
+          grep '^#define HAVE_ICONV 1' config.h
 
           # If a Guile process crashes, print the newest macOS crash report
           # (it has the native backtrace) before failing the step.
@@ -416,7 +419,7 @@ jobs:
 
           # Preserve dependency license texts and record exact Homebrew builds.
           licenses="$gnu/share/licenses"
-          direct="bdw-gc gmp libunistring readline"
+          direct="bdw-gc gmp libiconv libunistring readline"
           formulae="$({ printf '%s\n' $direct; brew deps --formula --union $direct; } | sort -u)"
           : >"$licenses/HOMEBREW-VERSIONS.txt"
           while IFS= read -r formula; do
@@ -459,13 +462,17 @@ jobs:
           # and load the bundled guile-readline extension.
           guile_check="$RUNNER_TEMP/guile-check.scm"
           cat >"$guile_check" <<'SCHEME'
-          (use-modules (ice-9 readline) (srfi srfi-1))
+          (use-modules (ice-9 readline) (srfi srfi-1)
+                       (ice-9 iconv) (rnrs bytevectors))
           (let ((root (canonicalize-path (cadr (command-line))))
                 (go (search-path %load-compiled-path "srfi/srfi-1.go")))
             (unless (and go (string-prefix? root (canonicalize-path go)))
               (error "srfi-1.go not loaded from the bundle:" go))
             (unless (= 45 (fold + 0 (iota 10)))
-              (error "arithmetic is broken")))
+              (error "arithmetic is broken"))
+            (unless (equal? (string->bytevector "\xe9" "ISO-8859-1")
+                            (u8-list->bytevector '(233)))
+              (error "iconv conversion is broken")))
           SCHEME
           "$gnu/bin/guile" --no-auto-compile \
             "$guile_check" "$gnu" 2>"$guile_check.err" || {
