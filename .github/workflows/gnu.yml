@@ -113,8 +113,10 @@ jobs:
           # (it has the native backtrace) before failing the step.
           crash_reports() {
             local report
-            report="$(ls -t "$HOME"/Library/Logs/DiagnosticReports/guile*.ips \
-                            /Library/Logs/DiagnosticReports/guile*.ips 2>/dev/null | head -n 1 || true)"
+            # The process may be named guile or lt-guile (libtool).
+            report="$(ls -t "$HOME"/Library/Logs/DiagnosticReports/*.ips \
+                            /Library/Logs/DiagnosticReports/*.ips 2>/dev/null \
+                      | grep -i guile | head -n 1 || true)"
             if [[ -n "$report" ]]; then
               echo "::group::Crash report $report"
               head -c 200000 "$report"
@@ -129,22 +131,21 @@ jobs:
           echo "Stack limit: $(ulimit -s)"
 
           jobs="$(sysctl -n hw.logicalcpu)"
-          # Build the C parts in parallel, then stage0 (the bootstrap
-          # compile of eval.scm, psyntax.scm and the compiler) serially:
-          # Guile 3.0.12 crashed in stage0 under parallel make on macOS,
-          # but built when stage0 ran with -j1. Later stages use the
-          # compiled stage0 and run in parallel again.
+          # Build the C parts in parallel and everything that runs Guile
+          # (stage0, stage1, stage2, guile-readline, ...) serially. On macOS,
+          # Guile 3.0.12 bootstrap compiles abort or segfault when several
+          # run at the same time (seen in stage0 and stage1), and build
+          # when they run one after another.
           # The top-level make generates libguile/scmconfig.h before
           # anything else; lib/ (gnulib) includes it.
           make -C libguile scmconfig.h
           make -j"$jobs" -C lib
           make -j"$jobs" -C meta
           make -j"$jobs" -C libguile
-          make -j1 -C stage0 || { crash_reports; exit 1; }
 
           # Guile's full test suite takes a long time; the bundle step runs
           # smoke tests against the relocated Guile instead.
-          make -j"$jobs" || { crash_reports; exit 1; }
+          make -j1 || { crash_reports; exit 1; }
           make install
 
       - name: Configure GNU poke
